@@ -1,0 +1,10 @@
+Open the door and find the key.
+
+You need to find another way inside.
+The front door is locked.
+
+Press E to interact.
+
+Your inventory is full.
+
+The bridge has collapsed. We must find another route.

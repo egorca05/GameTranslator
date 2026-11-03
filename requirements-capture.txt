@@ -1,0 +1,3 @@
+# Install with --no-deps: numpy and cv2 are already provided by requirements.txt.
+# Avoid installing opencv-python alongside rapidocr's opencv-python-headless.
+windows-capture==2.0.1; sys_platform == "win32"
