@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QUrl, Signal
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxyFactory, QNetworkReply, QNetworkRequest
 
 from . import __version__
 
@@ -30,7 +30,7 @@ def version_key(tag: str) -> tuple[int, int, int]:
     return tuple(int(part or 0) for part in match.groups())
 
 
-def newer_release(payload: bytes, installed: str = __version__) -> Release | None:
+def stable_release(payload: bytes) -> Release | None:
     release = json.loads(payload)
     if not isinstance(release, dict):
         raise ValueError("Неверный ответ GitHub.")
@@ -39,10 +39,16 @@ def newer_release(payload: bytes, installed: str = __version__) -> Release | Non
     tag = release.get("tag_name")
     if not isinstance(tag, str):
         raise ValueError("GitHub не вернул номер версии.")
-    if version_key(tag) <= version_key(installed):
-        return None
+    version_key(tag)
     # Only use version tags to construct a link to the known repository.
     return Release(tag.removeprefix("v"), f"{RELEASES_PAGE}/tag/{tag}")
+
+
+def newer_release(payload: bytes, installed: str = __version__) -> Release | None:
+    release = stable_release(payload)
+    if release and version_key(release.version) > version_key(installed):
+        return release
+    return None
 
 
 class UpdateChecker(QObject):
@@ -50,8 +56,10 @@ class UpdateChecker(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        QNetworkProxyFactory.setUseSystemConfiguration(True)
         self.network = QNetworkAccessManager(self)
         self.reply = None
+        self.latest_stable = None
 
     def check(self):
         if self.reply is not None:
@@ -84,7 +92,10 @@ class UpdateChecker(QObject):
             error = "Не удалось связаться с GitHub. Проверьте интернет и повторите попытку."
         else:
             try:
-                release = newer_release(bytes(reply.readAll()))
+                self.latest_stable = stable_release(bytes(reply.readAll()))
+                latest = self.latest_stable
+                if latest and version_key(latest.version) > version_key(__version__):
+                    release = latest
             except (ValueError, UnicodeError):
                 error = "Не удалось прочитать версию релиза на GitHub."
         reply.deleteLater()

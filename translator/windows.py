@@ -67,19 +67,21 @@ def find_source_window(region):
     return found[0] if found else None
 
 
-def register_hotkeys():
+def register_hotkeys(bindings=None):
     if os.name != "nt":
         return []
+    if bindings is None:
+        from .shortcuts import DEFAULT_SHORTCUTS, windows_bindings
+
+        bindings = windows_bindings(DEFAULT_SHORTCUTS)
     user32 = ctypes.windll.user32
-    # Ctrl+F7: one shot; F8: pause/resume; F9: select; F10: show/hide.
-    failed = []
-    for ident, vk in [(800, 0x76), (801, 0x77), (802, 0x78), (803, 0x79)]:
-        if not user32.RegisterHotKey(None, ident, 0x0002 | 0x4000, vk):
-            failed.append(ident)
-    return failed
+    return [
+        ident for ident, (modifiers, key) in bindings.items()
+        if not user32.RegisterHotKey(None, ident, modifiers | 0x4000, key)
+    ]
 
 
-def unregister_hotkeys():
+def unregister_hotkeys(identifiers=(800, 801, 802, 803)):
     if os.name == "nt":
-        for ident in (800, 801, 802, 803):
+        for ident in identifiers:
             ctypes.windll.user32.UnregisterHotKey(None, ident)

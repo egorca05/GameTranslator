@@ -32,7 +32,8 @@ def app_zip() -> bytes:
         PROJECT / "README_RU.md",
     )}
     files["setup_probe.py"] = HERE / "probe.py"
-    files["assets/icon.ico"] = PROJECT / "assets" / "icon.ico"
+    for name in ("icon.ico", "spin-up.png", "spin-down.png"):
+        files[f"assets/{name}"] = PROJECT / "assets" / name
     files.update({p.relative_to(PROJECT).as_posix(): p for p in (PROJECT / "translator").glob("*.py")})
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:

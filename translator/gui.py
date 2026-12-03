@@ -8,16 +8,18 @@ import time
 from ctypes import wintypes
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QTextCharFormat, QTextLayout, QTextOption
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-                               QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-                               QScrollArea, QSlider, QSpinBox, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QKeySequence, QPainter, QPen, QTextCharFormat, QTextLayout, QTextOption
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame,
+                               QHBoxLayout, QKeySequenceEdit, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton,
+                               QScrollArea, QSlider, QSpinBox, QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from . import __version__
 from .updates import RELEASES_PAGE, UpdateChecker
 from .core import Block, LatestJob, StableText, similar_reading, text_signature
 from .model import data_dir
 from .presentation import Typewriter, utf16_length
+from .shortcuts import DEFAULT_SHORTCUTS, HOTKEYS, PORTABLE, load_shortcuts, windows_bindings
+from .window_style import CONTROLS
 from .windows import exclude_from_capture, primary_size, register_hotkeys, unregister_hotkeys
 from .workers import OCRWorker, TranslationWorker
 
@@ -252,8 +254,8 @@ class HotkeyFilter(QAbstractNativeEventFilter):
             if msg.message == 0x0312:
                 action = {800: self.window.translate_once, 801: self.window.toggle_auto, 802: self.window.select_region,
                           803: self.window.toggle_overlay}.get(int(msg.wParam))
-                if action:
-                    QTimer.singleShot(0, action)
+                if action and not self.window.shortcuts_suspended:
+                    QTimer.singleShot(0, lambda: self.window.dispatch_hotkey(action))
                     return True, 0
         return False, 0
 
@@ -264,7 +266,8 @@ class MainWindow(QMainWindow):
         self.demo = demo
         self.setWindowTitle(f"Game Translator · EN → RU · {__version__}")
         self.screen = QApplication.primaryScreen()
-        self.resize(730,min(900,self.screen.availableGeometry().height()-40))
+        self.resize(510, 315)
+        self.setStyleSheet(CONTROLS)
         self.overlay = Overlay(self.screen)
         self.region = None
         self.active = False
@@ -282,49 +285,132 @@ class MainWindow(QMainWindow):
         self.stable = StableText()
         self.ocr_worker = self.translation_worker = None
         self.selector = None
+        self.shortcuts = DEFAULT_SHORTCUTS.copy()
+        self.registered_ids = ()
+        self.shortcuts_suspended = False
+        self.closing = False
 
-        root = QWidget()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(root)
-        self.setCentralWidget(scroll)
-        v = QVBoxLayout(root)
-        heading = QLabel("Game Translator")
-        heading.setStyleSheet("font-size: 28px; font-weight: 700;")
-        v.addWidget(heading)
-        v.addWidget(QLabel("Английский → русский · перевод на компьютере"))
-        help_menu = self.menuBar().addMenu("Справка")
-        self.check_updates_action = help_menu.addAction("Проверить обновления")
-        self.check_updates_action.triggered.connect(self.check_updates)
-        help_menu.addAction("Открыть релизы на GitHub", self.open_releases)
-        self.update_button = QPushButton()
-        self.update_button.setVisible(False)
-        self.update_button.clicked.connect(self.open_releases)
-        v.addWidget(self.update_button)
+        self.build_home()
+        self.build_settings()
+        self.build_history()
         self.update_checker = UpdateChecker(self)
         self.update_checker.finished.connect(self.on_update_result)
-        self.manual_update_check = False
         self.available_release = None
-        self.region_label = QLabel("Область пока не выбрана. Игра должна быть на основном мониторе.")
-        self.region_label.setWordWrap(True)
-        v.addWidget(self.region_label)
-        row = QHBoxLayout()
-        choose = QPushButton("1. Выбрать область")
-        choose.clicked.connect(self.select_region)
-        row.addWidget(choose)
-        self.start_button = QPushButton("2. Показать перевод")
-        self.start_button.clicked.connect(self.toggle)
-        row.addWidget(self.start_button)
-        v.addLayout(row)
-        self.once_button = QPushButton("Ручной: показать / скрыть · Ctrl + F7")
-        self.once_button.clicked.connect(self.translate_once)
-        v.addWidget(self.once_button)
-        form = QFormLayout()
+        self.load_settings()
+        self.hotkeys = HotkeyFilter(self)
+        QApplication.instance().installNativeEventFilter(self.hotkeys)
+        if not demo:
+            self.startup_update_timer = QTimer(self)
+            self.startup_update_timer.setSingleShot(True)
+            self.startup_update_timer.timeout.connect(self.update_checker.check)
+            self.startup_update_timer.start(1_500)
+            self.restore_hotkeys()
+            self.ocr_worker = OCRWorker()
+            self.ocr_worker.observed.connect(self.on_observed)
+            self.ocr_worker.source_ready.connect(self.on_source_ready)
+            self.ocr_worker.status.connect(self.status_label.setText)
+            self.ocr_worker.failed.connect(self.on_ocr_failed)
+            self.translation_worker = TranslationWorker(self.jobs)
+            self.translation_worker.translating.connect(self.on_translation_stage)
+            self.translation_worker.partial.connect(self.on_partial)
+            self.translation_worker.completed.connect(self.on_translated)
+            self.translation_worker.status.connect(self.status_label.setText)
+            self.translation_worker.failed.connect(self.on_translate_failed)
+            self.translation_worker.ready.connect(self.on_ready)
+            self.ocr_worker.start()
+            self.translation_worker.start()
+        self.watchdog = QTimer(self)
+        self.watchdog.timeout.connect(self.check_capture_health)
+        self.watchdog.start(500)
+        self.last_observation = time.monotonic()
+
+    def build_home(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(22, 21, 22, 17)
+        layout.setSpacing(14)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        icon = QLabel()
+        icon.setPixmap(QApplication.windowIcon().pixmap(42, 42))
+        header.addWidget(icon)
+        title = QVBoxLayout()
+        title.setSpacing(1)
+        name = QLabel("Game Translator")
+        name.setObjectName("appTitle")
+        title.addWidget(name)
+        language = QLabel("Английский → русский")
+        language.setObjectName("muted")
+        title.addWidget(language)
+        header.addLayout(title, 1)
+        menu_button = QToolButton()
+        menu_button.setText("Меню ▾")
+        menu_button.setAccessibleName("Меню приложения")
+        menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(menu_button)
+        self.settings_action = menu.addAction("Настройки", self.open_settings)
+        menu.addAction("Последний перевод", self.open_history)
+        menu_button.setMenu(menu)
+        header.addWidget(menu_button)
+        layout.addLayout(header)
+
+        card = QFrame()
+        card.setObjectName("controlPanel")
+        controls = QVBoxLayout(card)
+        controls.setContentsMargins(16, 14, 16, 16)
+        controls.setSpacing(10)
+        mode_row = QHBoxLayout()
         self.mode = QComboBox()
-        self.mode.addItem("Ручной — показать / скрыть по клавише", "manual")
-        self.mode.addItem("Автоматический — следить за текстом", "auto")
+        self.mode.setAccessibleName("Режим перевода")
+        self.mode.addItem("Ручной", "manual")
+        self.mode.addItem("Автоматический", "auto")
         self.mode.currentIndexChanged.connect(self.on_mode_changed)
-        form.addRow("Режим перевода",self.mode)
+        mode_row.addWidget(QLabel("Режим"))
+        mode_row.addWidget(self.mode, 1)
+        controls.addLayout(mode_row)
+        area_row = QHBoxLayout()
+        self.region_label = QLabel("Область не выбрана")
+        self.region_label.setObjectName("muted")
+        self.region_label.setWordWrap(True)
+        choose = QPushButton("Выбрать область")
+        choose.clicked.connect(self.select_region)
+        area_row.addWidget(self.region_label, 1)
+        area_row.addWidget(choose)
+        controls.addLayout(area_row)
+        self.start_button = QPushButton("Показать перевод")
+        self.start_button.setObjectName("primary")
+        self.start_button.clicked.connect(self.toggle)
+        controls.addWidget(self.start_button)
+        layout.addWidget(card)
+        self.status_label = QLabel("Загрузка моделей…" if not self.demo else "Готово к запуску")
+        self.status_label.setObjectName("activity")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+        layout.addStretch()
+
+    def build_settings(self):
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle("Настройки · Game Translator")
+        self.settings_dialog.resize(590, min(525, self.screen.availableGeometry().height() - 40))
+        self.settings_dialog.finished.connect(self.settings_closed)
+        layout = QVBoxLayout(self.settings_dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        self.settings_tabs = QTabWidget()
+        layout.addWidget(self.settings_tabs, 1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        translation_page = QWidget()
+        translation_page.setObjectName("translationSettings")
+        scroll.setWidget(translation_page)
+        self.settings_tabs.addTab(scroll, "Перевод")
+        form = QFormLayout(translation_page)
+        form.setContentsMargins(16, 14, 16, 16)
+        form.setVerticalSpacing(9)
         self.interval = QSpinBox()
         self.interval.setRange(150, 2000)
         self.interval.setValue(250)
@@ -373,63 +459,169 @@ class MainWindow(QMainWindow):
         self.wait_stable = QCheckBox("Ждать стабилизации текста (для печатающихся реплик)")
         self.wait_stable.setChecked(True)
         form.addRow(self.wait_stable)
-        v.addLayout(form)
-        hotkeys = QLabel("Ctrl + F7 — ручной: показать / скрыть\nCtrl + F8 — включить авто / пауза\nCtrl + F9 — выбрать область\nCtrl + F10 — временно скрыть / показать")
-        hotkeys.setStyleSheet("color: #94a3b8; padding: 8px 0;")
-        v.addWidget(hotkeys)
-        self.status_label = QLabel("Загрузка…" if not demo else "Режим проверки интерфейса")
-        self.status_label.setWordWrap(True)
-        v.addWidget(self.status_label)
-        self.source_label = QLabel("Захват: будет выбран при запуске")
-        self.source_label.setWordWrap(True)
-        v.addWidget(self.source_label)
-        self.timings = QLabel("Задержка появится после первого перевода.")
-        self.timings.setWordWrap(True)
-        v.addWidget(self.timings)
+        self.build_shortcuts_page()
+        self.build_about_page()
+        footer = QHBoxLayout()
+        footer.addStretch()
+        done = QPushButton("Готово")
+        done.setObjectName("primary")
+        done.clicked.connect(self.save_and_close_settings)
+        footer.addWidget(done)
+        layout.addLayout(footer)
+
+    def build_shortcuts_page(self):
+        page = QWidget()
+        self.settings_tabs.addTab(page, "Клавиши")
+        form = QFormLayout(page)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setVerticalSpacing(10)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        instructions = QLabel("Нажмите поле и введите сочетание. Очистка поля отключает клавишу. "
+                              "Нажмите «Готово», чтобы сохранить изменения.")
+        instructions.setObjectName("muted")
+        instructions.setWordWrap(True)
+        form.addRow(instructions)
+        self.shortcut_edits = {}
+        for ident, (label, _) in HOTKEYS.items():
+            edit = QKeySequenceEdit()
+            edit.setMaximumSequenceLength(1)
+            edit.setClearButtonEnabled(True)
+            edit.setAccessibleName(label)
+            self.shortcut_edits[str(ident)] = edit
+            form.addRow(label, edit)
+        reset = QPushButton("Восстановить сочетания по умолчанию")
+        reset.clicked.connect(lambda: self.fill_shortcut_edits(DEFAULT_SHORTCUTS))
+        form.addRow(reset)
+        self.shortcut_error = QLabel()
+        self.shortcut_error.setObjectName("error")
+        self.shortcut_error.setWordWrap(True)
+        self.shortcut_error.hide()
+        form.addRow(self.shortcut_error)
+        hint = QLabel("В игре выделяйте область с текстом. Esc отменяет выделение. "
+                      "Для одного снимка используйте ручной режим, для сменяющихся реплик — автоматический.")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        form.addRow(hint)
+
+    def build_about_page(self):
+        page = QWidget()
+        self.settings_tabs.addTab(page, "О программе")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 16, 16, 16)
+        title = QLabel("Game Translator")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+        layout.addWidget(QLabel(f"Установленная версия: {__version__}"))
+        author = QPushButton("Автор на GitHub · @egorca05")
+        author.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://github.com/egorca05")))
+        layout.addWidget(author, 0, Qt.AlignmentFlag.AlignLeft)
+        actions = QHBoxLayout()
+        self.check_updates_action = QPushButton("Проверить обновления")
+        self.check_updates_action.clicked.connect(self.check_updates)
+        actions.addWidget(self.check_updates_action)
+        self.update_button = QPushButton("Открыть релизы на GitHub")
+        self.update_button.clicked.connect(self.open_releases)
+        actions.addWidget(self.update_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.update_status = QLabel("Версия на GitHub: пока не проверена")
+        self.update_status.setObjectName("muted")
+        self.update_status.setWordWrap(True)
+        layout.addWidget(self.update_status)
+        layout.addStretch()
+
+    def build_history(self):
+        self.history_dialog = QDialog(self)
+        self.history_dialog.setWindowTitle("Последний перевод · Game Translator")
+        self.history_dialog.resize(565, 410)
+        layout = QVBoxLayout(self.history_dialog)
         self.history = QTextEdit()
-        self.history.setMinimumHeight(140)
         self.history.setReadOnly(True)
-        self.history.setPlaceholderText("Оригинал и полный перевод последнего результата")
-        v.addWidget(self.history, 1)
-        self.setStyleSheet("""
-            QMainWindow, QWidget {background:#0f172a; color:#e2e8f0; font:14px 'Segoe UI';}
-            QPushButton {background:#2563eb; border:0; border-radius:7px; padding:12px;}
-            QPushButton:hover {background:#3b82f6;}
-            QPushButton:disabled {background:#334155; color:#94a3b8;}
-            QTextEdit, QSpinBox, QComboBox {background:#1e293b; border:1px solid #334155; padding:5px;}
-        """)
-        self.load_settings()
-        self.hotkeys = HotkeyFilter(self)
-        QApplication.instance().installNativeEventFilter(self.hotkeys)
-        if not demo:
-            QTimer.singleShot(1_500, self.update_checker.check)
-            failed = register_hotkeys()
-            if failed:
-                QTimer.singleShot(500, lambda: QMessageBox.information(self, "Горячие клавиши",
-                    "Некоторые сочетания заняты другой программой. Кнопки в окне работают."))
-            self.ocr_worker = OCRWorker()
-            self.ocr_worker.observed.connect(self.on_observed)
-            self.ocr_worker.source_ready.connect(self.on_source_ready)
-            self.ocr_worker.status.connect(self.status_label.setText)
-            self.ocr_worker.failed.connect(self.on_ocr_failed)
-            self.translation_worker = TranslationWorker(self.jobs)
-            self.translation_worker.translating.connect(self.on_translation_stage)
-            self.translation_worker.partial.connect(self.on_partial)
-            self.translation_worker.completed.connect(self.on_translated)
-            self.translation_worker.status.connect(self.status_label.setText)
-            self.translation_worker.failed.connect(self.on_translate_failed)
-            self.translation_worker.ready.connect(self.on_ready)
-            self.ocr_worker.start()
-            self.translation_worker.start()
-        self.watchdog = QTimer(self)
-        self.watchdog.timeout.connect(self.check_capture_health)
-        self.watchdog.start(500)
-        self.last_observation = time.monotonic()
+        self.history.setPlaceholderText("Здесь появятся исходный текст и последний перевод.")
+        layout.addWidget(self.history, 1)
+        self.source_label = QLabel("Источник захвата пока не выбран")
+        self.source_label.setWordWrap(True)
+        self.source_label.setObjectName("muted")
+        layout.addWidget(self.source_label)
+        self.timings = QLabel()
+        self.timings.setWordWrap(True)
+        self.timings.setObjectName("muted")
+        layout.addWidget(self.timings)
+
+    def open_history(self):
+        self.history_dialog.show()
+        if self.active:
+            exclude_from_capture(int(self.history_dialog.winId()))
+        self.history_dialog.raise_()
+        self.history_dialog.activateWindow()
+
+    def fill_shortcut_edits(self, shortcuts):
+        for ident, edit in self.shortcut_edits.items():
+            edit.setKeySequence(QKeySequence.fromString(shortcuts[ident], PORTABLE))
+        self.shortcut_error.clear()
+        self.shortcut_error.hide()
+
+    def open_settings(self):
+        self.shortcuts_suspended = True
+        self.release_hotkeys()
+        self.fill_shortcut_edits(self.shortcuts)
+        self.settings_tabs.setCurrentIndex(0)
+        self.settings_dialog.open()
+        if self.active:
+            exclude_from_capture(int(self.settings_dialog.winId()))
+
+    def release_hotkeys(self):
+        unregister_hotkeys(self.registered_ids)
+        self.registered_ids = ()
+
+    def activate_hotkeys(self, bindings):
+        if self.demo:
+            return []
+        failed = register_hotkeys(bindings)
+        self.registered_ids = tuple(ident for ident in bindings if ident not in failed)
+        return failed
+
+    def restore_hotkeys(self):
+        failed = self.activate_hotkeys(windows_bindings(self.shortcuts))
+        if failed:
+            self.status_label.setText("Некоторые горячие клавиши заняты. Их можно поменять в настройках.")
+
+    def save_and_close_settings(self):
+        shortcuts = {ident: edit.keySequence().toString(PORTABLE)
+                     for ident, edit in self.shortcut_edits.items()}
+        try:
+            bindings = windows_bindings(shortcuts)
+        except ValueError as error:
+            self.show_shortcut_error(str(error))
+            return
+        failed = self.activate_hotkeys(bindings)
+        if failed:
+            self.release_hotkeys()
+            taken = ", ".join(shortcuts[str(ident)] for ident in failed)
+            self.show_shortcut_error(f"Windows не смогла назначить: {taken}. Выберите другие сочетания.")
+            return
+        self.shortcuts = shortcuts
+        self.shortcuts_suspended = False
+        self.settings_dialog.accept()
+
+    def show_shortcut_error(self, message):
+        self.settings_tabs.setCurrentIndex(1)
+        self.shortcut_error.setText(message)
+        self.shortcut_error.show()
+
+    def settings_closed(self):
+        if self.shortcuts_suspended and not self.closing:
+            self.restore_hotkeys()
+        self.shortcuts_suspended = False
+        self.save_settings()
+
+    def dispatch_hotkey(self, action):
+        if not self.shortcuts_suspended and not self.closing:
+            action()
 
     def check_updates(self):
-        self.manual_update_check = True
         self.check_updates_action.setEnabled(False)
-        self.statusBar().showMessage("Проверяю обновления на GitHub…")
+        self.update_status.setText("Проверка обновлений…")
         self.update_checker.check()
 
     def open_releases(self):
@@ -438,16 +630,19 @@ class MainWindow(QMainWindow):
 
     def on_update_result(self, release, error):
         self.check_updates_action.setEnabled(True)
-        if not error:
-            self.available_release = release
-            self.update_button.setVisible(release is not None)
-            if release is not None:
-                self.update_button.setText(f"Доступна версия {release.version} · открыть GitHub")
-        if self.manual_update_check:
-            self.statusBar().showMessage(
-                error or (f"Доступна версия {release.version}." if release else
-                          f"Установлена актуальная версия {__version__}."), 12_000)
-        self.manual_update_check = False
+        if error:
+            self.update_status.setText(error)
+            return
+        self.available_release = release
+        latest = self.update_checker.latest_stable
+        if release:
+            self.update_status.setText(f"Доступна версия {release.version}.")
+            self.update_button.setText("Открыть новую версию")
+        else:
+            self.update_status.setText(f"Версия на GitHub: {latest.version}. Новых версий нет."
+                                       if latest else "Стабильный релиз пока недоступен.")
+            self.update_button.setText("Открыть релизы на GitHub")
+        self.settings_action.setText("Настройки · доступно обновление" if release else "Настройки")
 
     def on_ready(self):
         self.ready = True
@@ -471,12 +666,13 @@ class MainWindow(QMainWindow):
         if self.active:
             self.pause()
         if hasattr(self,"start_button"):
-            self.start_button.setText("2. Показать перевод" if self.mode.currentData()=="manual" else "2. Начать авто")
+            self.start_button.setText("Показать перевод" if self.mode.currentData() == "manual" else "Начать автоперевод")
 
     def select_region(self):
         if self.selector is not None and self.selector.isVisible():
             return
         self.pause()
+        self.history_dialog.hide()
         self.showMinimized()
         self.selector = RegionSelector(self.screen)
         self.selector.selected.connect(self.set_region)
@@ -486,7 +682,7 @@ class MainWindow(QMainWindow):
 
     def set_region(self, rect):
         self.region = rect
-        self.region_label.setText(f"Область: {rect.width()} × {rect.height()} · позиция {rect.x()}, {rect.y()}")
+        self.region_label.setText(f"Область: {rect.width()} × {rect.height()}")
         self.showNormal()
         self.save_settings()
 
@@ -551,6 +747,7 @@ class MainWindow(QMainWindow):
         # Also exclude settings when the user restores the control window.
         exclude_from_capture(int(self.winId()))
         self.active = True
+        self.history_dialog.hide()
         self.overlay.set_status("Распознаю текст")
         self.last_observation = time.monotonic()
         self.start_button.setText("Скрыть перевод" if one_shot else "Пауза")
@@ -559,7 +756,7 @@ class MainWindow(QMainWindow):
         config = dict(session=self.session, region=region, interval=self.interval.value()/1000,
                       merge=self.merge.isChecked(), scale=[1.0, 1.5, 2.0][self.upscale.currentIndex()],
                       pixel=self.pixel.isChecked(),one_shot=one_shot)
-        self.status_label.setText("Разовый перевод: ожидание снимка…" if one_shot else "Перевод включён. Для паузы: Ctrl + F8")
+        self.status_label.setText("Разовый перевод: ожидание снимка…" if one_shot else "Автоперевод включён")
         self.showMinimized()
         # Identify the game window only after our settings window is minimized.
         def capture_if_current():
@@ -577,7 +774,7 @@ class MainWindow(QMainWindow):
         self.overlay.clear()
         self.overlay.hide()
         self.retained_values = []
-        self.start_button.setText("2. Показать перевод" if self.mode.currentData()=="manual" else "2. Начать авто")
+        self.start_button.setText("Показать перевод" if self.mode.currentData() == "manual" else "Начать автоперевод")
         for w in (self.interval,self.upscale,self.merge,self.wait_stable,self.hold,self.pixel):
             w.setEnabled(True)
         self.status_label.setText("Пауза")
@@ -660,7 +857,7 @@ class MainWindow(QMainWindow):
         self.timings.setText(f"OCR: {self.ocr_ms:.0f} мс · перевод: {ms:.0f} мс · после первого обнаружения: {elapsed:.0f} мс · кэш: {hits}/{len(values)}")
         self.history.setPlainText("\n\n".join(f"{b.text}\n→ {t}" for b, t in zip(self.blocks, values)))
         if self.one_shot:
-            self.status_label.setText("Ручной перевод показан. Ctrl + F7 — скрыть; следующее нажатие — новый перевод.")
+            self.status_label.setText("Ручной перевод показан")
         else:
             self.status_label.setText("Перевод готов. Автоматический режим включён.")
 
@@ -696,7 +893,8 @@ class MainWindow(QMainWindow):
                         scale=self.upscale.currentIndex(), merge=self.merge.isChecked(),
                         stable=self.wait_stable.isChecked(), hold=self.hold.value(), pixel=self.pixel.isChecked(),
                         typing=self.typing.isChecked(),typing_speed=self.typing_speed.value(),
-                        opacity=self.opacity.value(),mode=self.mode.currentData())
+                        opacity=self.opacity.value(),mode=self.mode.currentData(),
+                        shortcuts=self.shortcuts)
         try:
             path = data_dir() / "settings.json"
             temp = path.with_suffix(".tmp")
@@ -708,6 +906,7 @@ class MainWindow(QMainWindow):
     def load_settings(self):
         try:
             s = json.loads((data_dir() / "settings.json").read_text(encoding="utf-8"))
+            self.shortcuts = load_shortcuts(s.get("shortcuts"))
             self.interval.setValue(int(s["interval"]))
             self.font_size.setValue(int(s["font"]))
             self.upscale.setCurrentIndex(min(2, max(0, int(s["scale"]))))
@@ -725,14 +924,20 @@ class MainWindow(QMainWindow):
                 rect = QRect(*map(int, s["region"])).intersected(QRect(0, 0, self.screen.geometry().width(), self.screen.geometry().height()))
                 if rect.width() >= 40 and rect.height() >= 20:
                     self.region = rect
-                    self.region_label.setText(f"Сохранённая область: {rect.width()} × {rect.height()}")
-        except (OSError, ValueError, KeyError, TypeError):
+                    self.region_label.setText(f"Область: {rect.width()} × {rect.height()}")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
 
     def closeEvent(self, event):
+        self.closing = True
+        if hasattr(self, "startup_update_timer"):
+            self.startup_update_timer.stop()
+        self.settings_dialog.close()
+        self.history_dialog.close()
+        QApplication.instance().removeNativeEventFilter(self.hotkeys)
         self.pause()
         self.save_settings()
-        unregister_hotkeys()
+        self.release_hotkeys()
         self.jobs.close()
         if self.ocr_worker:
             self.ocr_worker.stop()
