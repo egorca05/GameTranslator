@@ -10,13 +10,12 @@ from translator.workers import OCRWorker
 
 
 class PixelAndCaptureTests(unittest.TestCase):
-    def test_word_corrections_can_be_disabled(self):
+    def test_word_corrections_are_applied_by_default(self):
         output=SimpleNamespace(txts=['Durin9'],scores=[.99],
                                boxes=np.array([[[0,0],[60,0],[60,20],[0,20]]],dtype=float))
         ocr=object.__new__(OCR);ocr.engine=Mock(return_value=output);ocr.pixel_engine=None
         image=np.zeros((50,100,3),dtype=np.uint8)
-        self.assertEqual(ocr.read(image,corrections=True)[0].text,'During')
-        self.assertEqual(ocr.read(image,corrections=False)[0].text,'Durin9')
+        self.assertEqual(ocr.read(image)[0].text,'During')
 
     def test_pixel_filter_keeps_both_white_and_red_text(self):
         image = np.full((20, 60, 3), (40, 30, 50), dtype=np.uint8)

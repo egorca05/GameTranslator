@@ -62,14 +62,13 @@ class OCRWorker(QThread):
                 try:
                     frame = camera.grab(region=config["region"], new_frame_only=False)
                     if frame is not None:
-                        profile = (config["region"],config["merge"],config["scale"],config.get("pixel",False),
-                                   config.get("ocr_fixes",True))
+                        profile = (config["region"],config["merge"],config["scale"],config.get("pixel",False))
                         blocks,sample = memo.lookup(frame,profile)
                         ms = 0.0
                         if blocks is None:
                             t = time.monotonic()
                             blocks = ocr.read(frame, merge=config["merge"], scale=config["scale"],
-                                              pixel=config.get("pixel",False),corrections=config.get("ocr_fixes",True))
+                                              pixel=config.get("pixel",False))
                             ms = (time.monotonic() - t) * 1000
                             memo.store(profile,sample,blocks)
                         self.observed.emit(session, blocks, ms, started)

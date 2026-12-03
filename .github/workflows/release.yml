@@ -1,0 +1,69 @@
+name: Build and publish Windows release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - translator/__init__.py
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-mingw-w64-x86-64
+          python3 -m venv /tmp/game-translator-venv
+          /tmp/game-translator-venv/bin/python -m pip install -r requirements.txt
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: /tmp/game-translator-venv/bin/python -m unittest discover -s tests
+
+      - name: Build and verify Windows release assets
+        id: build
+        run: |
+          version=$(python3 -c 'from translator import __version__; print(__version__)')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          filename="GameTranslator_EN_RU_v${version}"
+          mkdir dist
+          python3 launcher/build.py "dist/$filename.exe"
+          objdump -p "dist/$filename.exe" > "$RUNNER_TEMP/game-translator-pe.txt"
+          grep -q 'Windows GUI' "$RUNNER_TEMP/game-translator-pe.txt"
+          grep -Eiq 'Resource Directory .*\[.rsrc\]' "$RUNNER_TEMP/game-translator-pe.txt"
+          (
+            cd dist
+            python3 -m zipfile -c "$filename.zip" "$filename.exe"
+            sha256sum "$filename.exe" "$filename.zip" > SHA256SUMS.txt
+          )
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release if this version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists."
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Game Translator $RELEASE_TAG" --notes-file RELEASE_NOTES.md --latest

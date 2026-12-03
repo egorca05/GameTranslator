@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from importlib import metadata
 import json
 import os
 import shutil
@@ -30,6 +31,11 @@ def data_dir() -> Path:
         root = Path.home() / ".local" / "share" / "GameTranslator"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def local_ocr_models() -> tuple[Path, Path]:
+    root = metadata.distribution("rapidocr").locate_file("rapidocr/models")
+    return root / "PP-OCRv6_det_small.onnx", root / "PP-OCRv6_rec_small.onnx"
 
 
 def validate_model(root: Path):

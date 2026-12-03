@@ -7,12 +7,14 @@ import os
 import time
 from ctypes import wintypes
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QTextCharFormat, QTextLayout, QTextOption
+from PySide6.QtCore import QAbstractNativeEventFilter, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QTextCharFormat, QTextLayout, QTextOption
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
                                QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
                                QScrollArea, QSlider, QSpinBox, QTextEdit, QVBoxLayout, QWidget)
 
+from . import __version__
+from .updates import RELEASES_PAGE, UpdateChecker
 from .core import Block, LatestJob, StableText, similar_reading, text_signature
 from .model import data_dir
 from .presentation import Typewriter, utf16_length
@@ -260,7 +262,7 @@ class MainWindow(QMainWindow):
     def __init__(self, demo=False):
         super().__init__()
         self.demo = demo
-        self.setWindowTitle("Game Translator · EN → RU · 0.5")
+        self.setWindowTitle(f"Game Translator · EN → RU · {__version__}")
         self.screen = QApplication.primaryScreen()
         self.resize(730,min(900,self.screen.availableGeometry().height()-40))
         self.overlay = Overlay(self.screen)
@@ -291,6 +293,18 @@ class MainWindow(QMainWindow):
         heading.setStyleSheet("font-size: 28px; font-weight: 700;")
         v.addWidget(heading)
         v.addWidget(QLabel("Английский → русский · перевод на компьютере"))
+        help_menu = self.menuBar().addMenu("Справка")
+        self.check_updates_action = help_menu.addAction("Проверить обновления")
+        self.check_updates_action.triggered.connect(self.check_updates)
+        help_menu.addAction("Открыть релизы на GitHub", self.open_releases)
+        self.update_button = QPushButton()
+        self.update_button.setVisible(False)
+        self.update_button.clicked.connect(self.open_releases)
+        v.addWidget(self.update_button)
+        self.update_checker = UpdateChecker(self)
+        self.update_checker.finished.connect(self.on_update_result)
+        self.manual_update_check = False
+        self.available_release = None
         self.region_label = QLabel("Область пока не выбрана. Игра должна быть на основном мониторе.")
         self.region_label.setWordWrap(True)
         v.addWidget(self.region_label)
@@ -346,10 +360,6 @@ class MainWindow(QMainWindow):
         self.pixel = QCheckBox("Пиксельный шрифт / CRT-эффекты")
         self.pixel.setToolTip("Контрастная обработка цветного текста и увеличенный предел разрешения OCR. Может работать медленнее.")
         form.addRow(self.pixel)
-        self.ocr_fixes = QCheckBox("Исправлять G / 9 в известных английских словах")
-        self.ocr_fixes.setChecked(True)
-        self.ocr_fixes.setToolTip("Например, Durin9 → During. Обычные числа и неизвестные коды не заменяются.")
-        form.addRow(self.ocr_fixes)
         self.hold = QDoubleSpinBox()
         self.hold.setRange(.6, 5.0)
         self.hold.setSingleStep(.2)
@@ -392,6 +402,7 @@ class MainWindow(QMainWindow):
         self.hotkeys = HotkeyFilter(self)
         QApplication.instance().installNativeEventFilter(self.hotkeys)
         if not demo:
+            QTimer.singleShot(1_500, self.update_checker.check)
             failed = register_hotkeys()
             if failed:
                 QTimer.singleShot(500, lambda: QMessageBox.information(self, "Горячие клавиши",
@@ -414,6 +425,29 @@ class MainWindow(QMainWindow):
         self.watchdog.timeout.connect(self.check_capture_health)
         self.watchdog.start(500)
         self.last_observation = time.monotonic()
+
+    def check_updates(self):
+        self.manual_update_check = True
+        self.check_updates_action.setEnabled(False)
+        self.statusBar().showMessage("Проверяю обновления на GitHub…")
+        self.update_checker.check()
+
+    def open_releases(self):
+        url = self.available_release.url if self.available_release else RELEASES_PAGE
+        QDesktopServices.openUrl(QUrl(url))
+
+    def on_update_result(self, release, error):
+        self.check_updates_action.setEnabled(True)
+        if not error:
+            self.available_release = release
+            self.update_button.setVisible(release is not None)
+            if release is not None:
+                self.update_button.setText(f"Доступна версия {release.version} · открыть GitHub")
+        if self.manual_update_check:
+            self.statusBar().showMessage(
+                error or (f"Доступна версия {release.version}." if release else
+                          f"Установлена актуальная версия {__version__}."), 12_000)
+        self.manual_update_check = False
 
     def on_ready(self):
         self.ready = True
@@ -520,11 +554,11 @@ class MainWindow(QMainWindow):
         self.overlay.set_status("Распознаю текст")
         self.last_observation = time.monotonic()
         self.start_button.setText("Скрыть перевод" if one_shot else "Пауза")
-        for w in (self.interval,self.upscale,self.merge,self.wait_stable,self.hold,self.pixel,self.ocr_fixes):
+        for w in (self.interval,self.upscale,self.merge,self.wait_stable,self.hold,self.pixel):
             w.setEnabled(False)
         config = dict(session=self.session, region=region, interval=self.interval.value()/1000,
                       merge=self.merge.isChecked(), scale=[1.0, 1.5, 2.0][self.upscale.currentIndex()],
-                      pixel=self.pixel.isChecked(),one_shot=one_shot,ocr_fixes=self.ocr_fixes.isChecked())
+                      pixel=self.pixel.isChecked(),one_shot=one_shot)
         self.status_label.setText("Разовый перевод: ожидание снимка…" if one_shot else "Перевод включён. Для паузы: Ctrl + F8")
         self.showMinimized()
         # Identify the game window only after our settings window is minimized.
@@ -544,7 +578,7 @@ class MainWindow(QMainWindow):
         self.overlay.hide()
         self.retained_values = []
         self.start_button.setText("2. Показать перевод" if self.mode.currentData()=="manual" else "2. Начать авто")
-        for w in (self.interval,self.upscale,self.merge,self.wait_stable,self.hold,self.pixel,self.ocr_fixes):
+        for w in (self.interval,self.upscale,self.merge,self.wait_stable,self.hold,self.pixel):
             w.setEnabled(True)
         self.status_label.setText("Пауза")
 
@@ -662,7 +696,7 @@ class MainWindow(QMainWindow):
                         scale=self.upscale.currentIndex(), merge=self.merge.isChecked(),
                         stable=self.wait_stable.isChecked(), hold=self.hold.value(), pixel=self.pixel.isChecked(),
                         typing=self.typing.isChecked(),typing_speed=self.typing_speed.value(),
-                        opacity=self.opacity.value(),mode=self.mode.currentData(),ocr_fixes=self.ocr_fixes.isChecked())
+                        opacity=self.opacity.value(),mode=self.mode.currentData())
         try:
             path = data_dir() / "settings.json"
             temp = path.with_suffix(".tmp")
@@ -687,7 +721,6 @@ class MainWindow(QMainWindow):
             self.opacity.setValue(int(s.get("opacity",100)))
             self.update_opacity(self.opacity.value())
             self.mode.setCurrentIndex(1 if s.get("mode","manual")=="auto" else 0)
-            self.ocr_fixes.setChecked(bool(s.get("ocr_fixes",True)))
             if s.get("region") and s.get("screen") == [self.screen.geometry().width(), self.screen.geometry().height()]:
                 rect = QRect(*map(int, s["region"])).intersected(QRect(0, 0, self.screen.geometry().width(), self.screen.geometry().height()))
                 if rect.width() >= 40 and rect.height() >= 20:

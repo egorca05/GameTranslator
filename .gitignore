@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+*.log
+*.sqlite3
+*.part
+*.argosmodel
+*.onnx
+/models/
+/settings.json

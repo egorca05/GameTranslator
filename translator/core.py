@@ -78,7 +78,7 @@ def repair_game_ocr(text):
     """Repair a 9-shaped G only when the whole token is a known English word.
 
     Pure numbers, mixed item identifiers and unknown words are left untouched.
-    This is a finite optional word rule, not a general replacement of digits.
+    This is a finite word rule, not a general replacement of digits.
     """
     def repair(match):
         token = match.group()

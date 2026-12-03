@@ -96,7 +96,7 @@ def create_capture(config):
         raise RuntimeError("Не найден основной монитор Windows.")
     source = dxcam.create(device_idx=int(match[1]),output_idx=int(match[2]),output_color="BGR",
                           backend="dxgi",processor_backend="cv2")
-    return source, "экран (DXGI); для захвата окна запусти UPDATE.bat"
+    return source, "экран (DXGI); захват окна недоступен"
 
 
 class FrameMemo:
